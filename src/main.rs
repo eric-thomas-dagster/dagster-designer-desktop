@@ -14,6 +14,20 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::UpdaterExt;
 
+/// Windows: a console program (uv, netstat, taskkill, ...) started from this GUI app opens its own console window, and for
+/// the backend that window stays up for as long as the app runs. CREATE_NO_WINDOW starts it without one, and everything the
+/// backend launches in turn (dg, dagster, git, Claude Code) inherits that, so none of them can open a window either.
+/// No-op elsewhere.
+#[cfg(target_os = "windows")]
+fn no_console(cmd: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000)
+}
+#[cfg(not(target_os = "windows"))]
+fn no_console(cmd: &mut Command) -> &mut Command {
+    cmd
+}
+
 /// One action the current page wants reachable from the menu bar (e.g.
 /// Monitors' "Refresh" / "Generate with AI" / "New Monitor" header buttons).
 /// `id` is whatever the page wants back in the "menu-action" event; it's
@@ -226,7 +240,7 @@ fn kill_stale_backend_on_port(port: u16) {
 /// killed it -- confirmed live: this exact scenario during development.
 #[cfg(target_os = "windows")]
 fn kill_stale_backend_on_port(port: u16) {
-    let Ok(output) = Command::new("netstat").args(["-ano"]).output() else {
+    let Ok(output) = no_console(&mut Command::new("netstat")).args(["-ano"]).output() else {
         return;
     };
     let text = String::from_utf8_lossy(&output.stdout);
@@ -239,7 +253,7 @@ fn kill_stale_backend_on_port(port: u16) {
             };
             // Only kill python/uv processes (our backend), never an
             // unrelated app that happens to hold the port.
-            let image = Command::new("tasklist")
+            let image = no_console(&mut Command::new("tasklist"))
                 .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
                 .output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
@@ -249,7 +263,7 @@ fn kill_stale_backend_on_port(port: u16) {
                 continue;
             }
             eprintln!("Killing stale process on port {port}: pid {pid}");
-            let _ = Command::new("taskkill").args(["/F", "/PID", pid]).status();
+            let _ = no_console(&mut Command::new("taskkill")).args(["/F", "/PID", pid]).status();
             killed_any = true;
         }
     }
@@ -314,7 +328,8 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<Child, String> {
         .try_clone()
         .map_err(|e| format!("could not clone backend log handle: {e}"))?;
 
-    Command::new(&uv)
+    let mut backend = Command::new(&uv);
+    backend
         .args([
             "run",
             "uvicorn",
@@ -338,7 +353,9 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<Child, String> {
         // are already UTF-8.
         .env("PYTHONUTF8", "1")
         .stdout(Stdio::from(stdout_log))
-        .stderr(Stdio::from(stderr_log))
+        .stderr(Stdio::from(stderr_log));
+    no_console(&mut backend);
+    backend
         .spawn()
         .map_err(|e| {
             format!(
@@ -434,7 +451,7 @@ fn wait_for_backend(port: u16) {
 /// how this file already shells out to lsof/netstat/taskkill elsewhere.
 fn stop_all_dev_servers() {
     let url = format!("http://127.0.0.1:{BACKEND_PORT}/api/v1/dagster-ui/stop-all");
-    let _ = Command::new("curl")
+    let _ = no_console(&mut Command::new("curl"))
         .args(["-s", "-m", "3", "-X", "POST", &url])
         .output();
 }
