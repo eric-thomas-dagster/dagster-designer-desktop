@@ -3,21 +3,105 @@ name: Release
 on:
   push:
     branches: [main]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      # false = build every platform and keep the installers as run artifacts, but publish nothing: no release, no
+      # update feed. For trying a change to the build itself without touching what people download or auto-update to.
+      publish:
+        description: Publish the build (release + update feed)
+        type: boolean
+        default: true
+      # The dagster_designer branch or commit to build and test (default: main). Only main can be published.
+      product_ref:
+        description: dagster_designer branch or commit to build (only main can be published)
+        type: string
+        default: main
 
 permissions:
   contents: write
 
+# One release at a time: two runs would race on the same tags and the rolling "latest" release. A run that starts while
+# another is going waits its turn.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  # One dagster_designer commit for the whole run: the tests, the release notes and every platform's build use exactly it, and
+  # the release says it was built from it (the automatic check relies on that).
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Pin the commit
+        id: sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.product_ref || 'main' }}
+          PUBLISHING: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
+        run: |
+          if [ "$PUBLISHING" = "true" ] && [ "$REF" != "main" ]; then
+            echo "::error::Only main can be published. Untick Publish to try another ref."
+            exit 1
+          fi
+          echo "sha=$(gh api "repos/eric-thomas-dagster/dagster_designer/commits/$REF" --jq .sha)" >> "$GITHUB_OUTPUT"
+
+  # Nothing is built, let alone published, unless these pass on that commit.
+  # dagster_designer's own checks: type check, frontend tests, backend tests, the browser smoke test, Windows path guards.
+  product-tests:
+    needs: resolve
+    uses: eric-thomas-dagster/dagster_designer/.github/workflows/ci.yml@main
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  # This repo's own tests: the shell's Rust unit tests (keychain, editor paths, ...) and the release logic.
+  rust-tests:
+    needs: resolve
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout main repo (for ../backend resources)
+        uses: actions/checkout@v4
+        with:
+          repository: eric-thomas-dagster/dagster_designer
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: dagster_designer
+      - name: Checkout this repo into dagster_designer/src-tauri
+        uses: actions/checkout@v4
+        with:
+          path: dagster_designer/src-tauri
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev libgtk-3-dev
+      - name: Create placeholder vendor/uv binaries
+        run: |
+          mkdir -p dagster_designer/src-tauri/vendor/uv
+          touch dagster_designer/src-tauri/vendor/uv/uv dagster_designer/src-tauri/vendor/uv/uvx
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: dagster_designer/src-tauri
+      - name: Rust unit tests
+        working-directory: dagster_designer/src-tauri
+        run: cargo test --bin dagster-designer
+      - name: Release script tests
+        working-directory: dagster_designer/src-tauri
+        run: |
+          ./scripts/test-auto-release.sh
+          ./scripts/test-launch-test.sh
+
   # What changed since the previous release: the commit subjects in dagster_designer between the commit the
   # last release recorded ("Built from dagster_designer@<sha>" in its notes) and the one being built now.
   notes:
+    needs: resolve
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main repo (full history, for the changelog)
         uses: actions/checkout@v4
         with:
           repository: eric-thomas-dagster/dagster_designer
+          ref: ${{ needs.resolve.outputs.sha }}
           fetch-depth: 0
       - name: Build release notes
         env:
@@ -40,11 +124,11 @@ jobs:
           path: notes.md
 
   build:
-    needs: notes
+    needs: [resolve, notes, product-tests, rust-tests]
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
       # Same sibling-repo layout as ci.yml, but this time frontend/ is
@@ -54,6 +138,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: eric-thomas-dagster/dagster_designer
+          ref: ${{ needs.resolve.outputs.sha }}
           path: dagster_designer
       - name: Checkout this repo into dagster_designer/src-tauri
         uses: actions/checkout@v4
@@ -72,11 +157,20 @@ jobs:
         run: |
           VERSION="0.1.${{ github.run_number }}"
           node -e "const fs=require('fs');const p='dagster_designer/src-tauri/tauri.conf.json';const c=JSON.parse(fs.readFileSync(p,'utf8'));c.version='$VERSION';if(process.env.HAS_KEY==='true')c.bundle.createUpdaterArtifacts=true;fs.writeFileSync(p,JSON.stringify(c,null,2)+'\n')"
+          # Cargo.toml too: its version feeds the compiled program, and changing it also forces the app crate to rebuild
+          # instead of reusing a cached build that still has the old version baked in.
+          node -e "const fs=require('fs');const p='dagster_designer/src-tauri/Cargo.toml';const t=fs.readFileSync(p,'utf8');if(!/^version = \".*\"$/m.test(t))throw new Error('no package version line in Cargo.toml');fs.writeFileSync(p,t.replace(/^version = \".*\"$/m,'version = \"$VERSION\"'))"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           name: release-notes
           path: release-notes
+      # Tauri's Linux build needs WebKitGTK and a few desktop libraries (see tauri.app prerequisites).
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev libgtk-3-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -101,6 +195,51 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run app:build
 
+      # Run the built program and ask what version it believes it is. The updater compares THAT with the release feed, so if it
+      # disagrees with the version being released every user is offered the update forever (it once reported 0.1.0).
+      - name: Check the app reports the released version
+        shell: bash
+        working-directory: dagster_designer/src-tauri
+        run: |
+          exe=target/release/dagster-designer
+          [ "$RUNNER_OS" = Windows ] && exe="$exe.exe"
+          out="$RUNNER_TEMP/app-version.txt"
+          rm -f "$out"
+          "$exe" --print-version "$out"
+          got=$(tr -d '\r\n' < "$out")
+          echo "the app reports version '$got'; releasing '$VERSION'"
+          [ "$got" = "$VERSION" ] || { echo "VERSION MISMATCH: the built app reports '$got' but this release is '$VERSION'" >&2; exit 1; }
+
+      # Start the backend from the app that was just built, exactly as the app does, and check it answers -- before anything is
+      # published. Catches a file missing from the bundle, a uv that won't run, a dependency that won't install on this OS.
+      - name: Launch test (macOS)
+        if: runner.os == 'macOS'
+        working-directory: dagster_designer/src-tauri
+        run: ./scripts/launch-test.sh "target/release/bundle/macos/Dagster Designer.app/Contents/Resources"
+
+      - name: Launch test (Linux)
+        if: runner.os == 'Linux'
+        working-directory: dagster_designer/src-tauri
+        run: |
+          dir="$RUNNER_TEMP/deb"
+          mkdir -p "$dir"
+          dpkg-deb -x target/release/bundle/deb/*.deb "$dir"
+          ./scripts/launch-test.sh "$dir/usr/lib/Dagster Designer"
+
+      # Windows: unpack the MSI without installing it, then run the same check.
+      - name: Launch test (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: dagster_designer/src-tauri
+        run: |
+          msi=$(ls target/release/bundle/msi/*.msi | head -1)
+          target="$RUNNER_TEMP/msi"
+          mkdir -p "$target"
+          msiexec //a "$(cygpath -w "$msi")" //qn TARGETDIR="$(cygpath -w "$target")"
+          main=$(find "$target" -path "*backend/app/main.py" | head -1)
+          [ -n "$main" ] || { echo "no backend/app/main.py in the unpacked installer"; find "$target" -maxdepth 3 | head -30; exit 1; }
+          ./scripts/launch-test.sh "$(dirname "$(dirname "$(dirname "$main")")")"
+
       - name: Locate built installer(s)
         id: artifacts
         shell: bash
@@ -114,6 +253,14 @@ jobs:
             cp macos/*.app.tar.gz "$GITHUB_WORKSPACE/out/Dagster-Designer-darwin-aarch64.app.tar.gz"
             cp macos/*.app.tar.gz.sig "$GITHUB_WORKSPACE/out/Dagster-Designer-darwin-aarch64.app.tar.gz.sig"
             fi
+          elif [ "${{ runner.os }}" = "Linux" ]; then
+            cp deb/*.deb "$GITHUB_WORKSPACE/out/"
+            cp appimage/*.AppImage "$GITHUB_WORKSPACE/out/"
+            if ls appimage/*.AppImage.sig >/dev/null 2>&1; then
+              # On Linux the AppImage itself is the update package; its signature sits beside it.
+              cp appimage/*.AppImage "$GITHUB_WORKSPACE/out/Dagster-Designer-linux-x86_64.AppImage"
+              cp appimage/*.AppImage.sig "$GITHUB_WORKSPACE/out/Dagster-Designer-linux-x86_64.AppImage.sig"
+            fi
           else
             find msi nsis -type f \( -name "*.msi" -o -name "*.exe" \) -exec cp {} "$GITHUB_WORKSPACE/out/" \;
             if ls nsis/*-setup.exe.sig >/dev/null 2>&1; then
@@ -123,7 +270,15 @@ jobs:
           fi
           ls -la "$GITHUB_WORKSPACE/out"
 
+      - name: Keep the installers as a run artifact (not publishing)
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ runner.os }}
+          path: out/*
+
       - name: Publish to the rolling "latest" release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
@@ -134,6 +289,7 @@ jobs:
 
       # An immutable, versioned copy with the same notes, so an older build stays downloadable.
       - name: Publish the versioned release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VERSION }}
@@ -146,6 +302,7 @@ jobs:
   # this build's version and each platform's signed update package.
   manifest:
     needs: build
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -171,6 +328,12 @@ jobs:
             '{version: $version, notes: $notes, pub_date: $date, platforms: {
                "darwin-aarch64": {signature: $mac_sig, url: $mac_url},
                "windows-x86_64": {signature: $win_sig, url: $win_url}}}' > latest.json
+          # Linux joins the feed when its package was signed (the AppImage is the update package there).
+          if [ -f sigs/Dagster-Designer-linux-x86_64.AppImage.sig ]; then
+            jq --arg sig "$(cat sigs/Dagster-Designer-linux-x86_64.AppImage.sig)" \
+               --arg url "$BASE/Dagster-Designer-linux-x86_64.AppImage" \
+               '.platforms["linux-x86_64"] = {signature: $sig, url: $url}' latest.json > latest.tmp && mv latest.tmp latest.json
+          fi
           cat latest.json
           gh release upload latest latest.json --repo "$REPO" --clobber
           gh release upload "v$VERSION" latest.json --repo "$REPO" --clobber
@@ -179,6 +342,7 @@ jobs:
   # Keep just this build's installers there (every older build stays downloadable from its own vX.Y.Z release).
   prune-latest:
     needs: build
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
