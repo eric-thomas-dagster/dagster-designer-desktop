@@ -531,8 +531,18 @@ fn build_menu(
     let check_updates = MenuItemBuilder::with_id("native:update", "Check for Updates…").build(app)?;
     let reveal_logs_item = MenuItemBuilder::with_id("native:logs", "Reveal Logs in Finder").build(app)?;
 
+    // The app's own About (version, links, who made it) lives in Settings; the system's stock panel has none of that.
+    let about_item = MenuItemBuilder::with_id("help:about", "About Dagster Designer").build(app)?;
+    let shortcuts_item = MenuItemBuilder::with_id("help:shortcuts", "Keyboard Shortcuts")
+        .accelerator("CmdOrCtrl+/")
+        .build(app)?;
+    let whats_new_item = MenuItemBuilder::with_id("help:whats-new", "What's New").build(app)?;
+    let release_notes_item = MenuItemBuilder::with_id("help:release-notes", "Release Notes").build(app)?;
+    let docs_item = MenuItemBuilder::with_id("help:docs", "Documentation").build(app)?;
+    let feedback_item = MenuItemBuilder::with_id("help:feedback", "Send Feedback…").build(app)?;
+
     let app_menu = SubmenuBuilder::new(app, "Dagster Designer")
-        .item(&PredefinedMenuItem::about(app, None, None)?)
+        .item(&about_item)
         .item(&check_updates)
         .separator()
         .item(&settings)
@@ -658,6 +668,12 @@ fn build_menu(
         .build()?;
 
     let help_menu = SubmenuBuilder::new(app, "Help")
+        .item(&shortcuts_item)
+        .item(&whats_new_item)
+        .item(&release_notes_item)
+        .item(&docs_item)
+        .separator()
+        .item(&feedback_item)
         .item(&reveal_logs_item)
         .build()?;
 
@@ -1112,6 +1128,7 @@ fn main() {
                 || id.starts_with("app:")
                 || id.starts_with("page:")
                 || id.starts_with("view:")
+                || id.starts_with("help:")
             {
                 // The frontend owns what happens next (opening its existing
                 // dialogs, calling its existing save function, ...); we just
