@@ -165,6 +165,11 @@ jobs:
         with:
           name: release-notes
           path: release-notes
+      # The rolling release must not say "Built from dagster_designer@<sha>" until every platform has published: the
+      # automatic check takes that line to mean the commit shipped. The manifest job adds it once all builds succeeded.
+      - name: Notes without the built-from line (for the rolling release)
+        shell: bash
+        run: grep -v '^Built from dagster_designer@' release-notes/notes.md > release-notes/notes-pending.md || true
       # Tauri's Linux build needs WebKitGTK and a few desktop libraries (see tauri.app prerequisites).
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -283,7 +288,7 @@ jobs:
         with:
           tag_name: latest
           name: Latest build (v${{ env.VERSION }})
-          body_path: release-notes/notes.md
+          body_path: release-notes/notes-pending.md
           make_latest: true
           files: out/*
 
@@ -337,6 +342,14 @@ jobs:
           cat latest.json
           gh release upload latest latest.json --repo "$REPO" --clobber
           gh release upload "v$VERSION" latest.json --repo "$REPO" --clobber
+      # Every platform published (this job only runs when all builds succeeded): now record which dagster_designer commit
+      # the rolling release was built from, which is what scripts/auto-release.sh reads.
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes
+      - name: Mark the rolling release as built from this commit
+        run: gh release edit latest --repo "${{ github.repository }}" --notes-file release-notes/notes.md
 
   # `latest` is one rolling release, and each build only adds its files -- so old versions piled up on it.
   # Keep just this build's installers there (every older build stays downloadable from its own vX.Y.Z release).
