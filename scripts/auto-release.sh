@@ -8,8 +8,9 @@
 #   - the product repo's main differs from the commit the latest release says it was built from
 #     (release notes end with "Built from dagster_designer@<sha>")
 #   - no release run is queued or in progress
-#   - the last release run didn't fail after that newest commit -- otherwise a broken build would retry forever;
-#     it waits for a new commit instead
+#   - fewer than two release runs failed (or were cancelled) after that newest commit -- one retry covers a flaky
+#     runner; a second failure means a broken build, which waits for a new commit instead of retrying forever.
+#     A release missing a platform has no "Built from" line (release.yml adds it only once every platform published).
 #
 # Needs: gh (authenticated), GH_TOKEN with actions:write on this repo. Env: THIS_REPO, MAIN_REPO; DRY_RUN=1 to only report.
 set -euo pipefail
@@ -35,10 +36,12 @@ if [ "$active" != "0" ]; then
   exit 0
 fi
 
-read -r last_conclusion last_created < <(gh run list --repo "$THIS_REPO" --workflow release.yml --limit 1 \
-  --json conclusion,createdAt -q '.[0] | "\(.conclusion) \(.createdAt)"' 2>/dev/null || echo "none 1970-01-01T00:00:00Z")
-if [ "$last_conclusion" != "success" ] && [ "$last_conclusion" != "none" ] && [[ "$last_created" > "$head_date" ]]; then
-  echo "The last release run ($last_conclusion, $last_created) came after ${head_sha:0:7} and did not succeed;"
+# Runs that started after the newest commit and didn't succeed. One is retried (a macOS runner that never started
+# cancels the whole platform, and the commit never ships); two in a row means the build itself is broken.
+failed_since=$(gh run list --repo "$THIS_REPO" --workflow release.yml --limit 5 --json conclusion,createdAt \
+  -q "[.[] | select(.conclusion != \"success\" and .createdAt > \"$head_date\")] | length" 2>/dev/null || echo 0)
+if [ "${failed_since:-0}" -ge 2 ]; then
+  echo "$failed_since release runs since ${head_sha:0:7} did not succeed;"
   echo "not retrying until ${MAIN_REPO} gets a new commit."
   exit 0
 fi
