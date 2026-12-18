@@ -1,6 +1,13 @@
 # Dagster Designer Desktop
 
-Tauri v2 (Rust) shell that wraps [Dagster Designer](https://github.com/eric-thomas-dagster/dagster_designer) as a native macOS app: it spawns the FastAPI backend as a sidecar process, loads the built Vite frontend, and adds a native menu bar (File/Edit/View/Project/Actions/Window), native notifications, and a native folder picker.
+Tauri v2 (Rust) shell that wraps [Dagster Designer](https://github.com/eric-thomas-dagster/dagster_designer) as a native app for macOS (Apple Silicon), Windows and Linux: it starts the FastAPI backend as a sidecar process, loads the built Vite frontend, and adds:
+
+- a native menu bar (File/Edit/View/Project/Actions/Window/Help), including **Project ▸ Import from…** for Airflow, ADF, SSIS, Control-M, Alteryx and other tools
+- Open Recent, a `designer` terminal command, and opening project folders from the OS (see below)
+- background mode with a tray icon, and native notifications when runs finish
+- API keys and the Dagster+ token (from **Sign in to Dagster+**) kept in the OS keychain
+- native folder and file pickers, drag-and-drop, and Open in VS Code / Cursor
+- signed in-app updates, and a first launch that works with no network
 
 ## Layout assumption
 
