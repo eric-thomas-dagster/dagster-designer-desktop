@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -72,7 +73,42 @@ def ensure_env(uv: str, venv: Path) -> None:
     log(f"backend environment ready in {time.time() - started:.0f}s")
 
 
+def ignore_stray_console_events() -> list[str]:
+    """Windows: don't let a stray console Ctrl+Break/Ctrl+C stop the backend through this launcher.
+
+    Every process the app starts shares one hidden console, and Windows delivers a console control event to all of
+    them. If this launcher got Ctrl+C, subprocess.run would raise KeyboardInterrupt and kill uvicorn on its way out
+    (one such event, probably sent while a project's dev server was torn down, once took the whole app down). The app
+    stops the backend by killing it (child.kill() and taskkill /F in src/main.rs), never with a console event, so
+    ignoring them here loses nothing. Ctrl+C still works when someone runs this by hand in a terminal (stdin is a TTY).
+    DESIGNER_IGNORE_CONSOLE_CTRL=0 turns this off, =1 always ignores Ctrl+C too. Returns the signal names ignored."""
+    if sys.platform != "win32":
+        return []
+    switch = os.environ.get("DESIGNER_IGNORE_CONSOLE_CTRL", "").strip()
+    if switch == "0":
+        return []
+    try:
+        interactive = bool(sys.stdin) and sys.stdin.isatty()
+    except (AttributeError, ValueError, OSError):
+        interactive = False
+    names = ["SIGBREAK"] + (["SIGINT"] if switch == "1" or not interactive else [])
+    ignored = []
+    for name in names:
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, lambda signum, frame: log(f"ignored a stray console event ({signum})"))
+            ignored.append(name)
+        except (ValueError, OSError):
+            pass
+    return ignored
+
+
 def main() -> None:
+    ignored = ignore_stray_console_events()
+    if ignored:
+        log("ignoring stray console events: " + ", ".join(ignored))
     parser = argparse.ArgumentParser()
     parser.add_argument("--uv", required=True)
     parser.add_argument("--venv", required=True, type=Path)
