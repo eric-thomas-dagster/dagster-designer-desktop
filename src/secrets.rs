@@ -12,7 +12,8 @@ use std::sync::Mutex;
 const SERVICE: &str = "com.dagsterlabs.designer";
 
 /// The environment variables whose values are kept in the keychain. Anything else stays in the backend's `.env`.
-pub const SECRET_ENV_VARS: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "LOCAL_LLM_API_KEY"];
+/// `DAGSTER_CLOUD_API_TOKEN` is the Dagster+ user token from "Sign in to Dagster+" (the name the Dagster+ CLIs use).
+pub const SECRET_ENV_VARS: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "LOCAL_LLM_API_KEY", "DAGSTER_CLOUD_API_TOKEN"];
 
 pub fn is_secret_name(name: &str) -> bool {
     SECRET_ENV_VARS.contains(&name)
@@ -181,7 +182,9 @@ mod tests {
     #[test]
     fn only_the_listed_names_are_secrets() {
         assert!(is_secret_name("OPENAI_API_KEY") && is_secret_name("ANTHROPIC_API_KEY") && is_secret_name("LOCAL_LLM_API_KEY"));
+        assert!(is_secret_name("DAGSTER_CLOUD_API_TOKEN"));
         assert!(!is_secret_name("LOCAL_LLM_BASE_URL") && !is_secret_name("PATH") && !is_secret_name("ANTHROPIC_WORKSPACE_ID"));
+        assert!(!is_secret_name("DAGSTER_CLOUD_ORGANIZATION") && !is_secret_name("DAGSTER_PLUS_REGION"));
     }
 
     #[test]
@@ -193,6 +196,15 @@ mod tests {
         assert_eq!(store.get("OPENAI_API_KEY").unwrap().as_deref(), Some("sk-1"));
         assert_eq!(store.get("ANTHROPIC_API_KEY").unwrap().as_deref(), Some("sk-ant"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# keys\nLOCAL_LLM_BASE_URL='http://localhost:11434'\n\nOTHER=1\n");
+    }
+
+    #[test]
+    fn a_dagster_plus_token_left_in_the_env_file_moves_to_the_keychain_but_the_org_stays() {
+        let (_d, path) = env_file("DAGSTER_CLOUD_ORGANIZATION='acme'\nDAGSTER_CLOUD_API_TOKEN='user:t'\n");
+        let store = MemoryStore::default();
+        assert_eq!(migrate_env_file(&path, &store), vec!["DAGSTER_CLOUD_API_TOKEN"]);
+        assert_eq!(store.get("DAGSTER_CLOUD_API_TOKEN").unwrap().as_deref(), Some("user:t"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "DAGSTER_CLOUD_ORGANIZATION='acme'\n");
     }
 
     #[test]
