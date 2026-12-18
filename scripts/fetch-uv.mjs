@@ -108,6 +108,16 @@ function fetchMac() {
   });
 }
 
+// tauri.conf.json bundles vendor/offline/ (the offline bundle: Python + wheels, built by build-offline-bundle.sh, which the
+// Release workflow runs before this). A build without it still needs the folder to exist; the app then starts the backend
+// with `uv run` and downloads what it needs, as before.
+const offlineDir = join(scriptDir, '..', 'vendor', 'offline');
+if (!existsSync(join(offlineDir, 'bundle.json'))) {
+  mkdirSync(offlineDir, { recursive: true });
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(join(offlineDir, 'README.txt'), 'No offline bundle in this build (scripts/build-offline-bundle.sh makes one).\n');
+}
+
 if (process.platform === 'win32') {
   await fetchWindows();
 } else if (process.platform === 'darwin') {

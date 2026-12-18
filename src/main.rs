@@ -140,6 +140,26 @@ fn uv_path(app: &tauri::AppHandle) -> PathBuf {
     }
 }
 
+/// How a Release build starts the backend with no network: `offline/` in the resources (scripts/build-offline-bundle.sh)
+/// holds a managed Python, a wheelhouse of every dependency, and launch_backend.py, which builds the backend's environment
+/// from those wheels on first launch and then runs uvicorn from it. `bundle.json` says where the Python is.
+#[derive(Debug, PartialEq)]
+struct OfflineLaunch {
+    dir: PathBuf,
+    python: PathBuf,
+    launcher: PathBuf,
+}
+
+/// The offline bundle under `resource_dir`, if this build has a usable one (a dev build, or a build made without running
+/// build-offline-bundle.sh, has none and starts the backend with `uv run` as before).
+fn offline_launch(resource_dir: &std::path::Path) -> Option<OfflineLaunch> {
+    let dir = resource_dir.join("offline");
+    let info: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("bundle.json")).ok()?).ok()?;
+    let python = dir.join(info["python_exe"].as_str()?);
+    let launcher = dir.join("launch_backend.py");
+    (python.is_file() && launcher.is_file()).then_some(OfflineLaunch { dir, python, launcher })
+}
+
 /// Small persisted app preferences, currently just the projects folder.
 /// Lives in the (hidden) app-data dir -- it's the *pointer* to where
 /// projects live that's fine to keep out of sight, not the projects
@@ -370,17 +390,36 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<Child, String> {
         eprintln!("Moved {} API key(s) from the .env file into the keychain: {}", moved.len(), moved.join(", "));
     }
 
-    let mut backend = Command::new(&uv);
+    let port = BACKEND_PORT.to_string();
+    let uvicorn_args = ["app.main:app", "--host", "127.0.0.1", "--port", port.as_str()];
+    let offline = if cfg!(debug_assertions) {
+        None
+    } else {
+        app.path().resource_dir().ok().and_then(|r| offline_launch(&r))
+    };
+    let mut backend = match &offline {
+        // Nothing to download: the bundled Python runs launch_backend.py, which installs the backend's environment from the
+        // bundled wheels the first time (into app data, which survives updates) and then starts uvicorn from it.
+        Some(b) => {
+            let mut c = Command::new(&b.python);
+            c.arg(&b.launcher)
+                .arg("--uv")
+                .arg(&uv)
+                .arg("--venv")
+                .arg(app_data_dir.join("backend-env"))
+                .arg("--")
+                .args(uvicorn_args)
+                .env("DESIGNER_OFFLINE_BUNDLE", &b.dir);
+            c
+        }
+        // `uv run` fetches Python and the dependencies itself (dev builds, or a build without the bundle).
+        None => {
+            let mut c = Command::new(&uv);
+            c.arg("run").arg("uvicorn").args(uvicorn_args);
+            c
+        }
+    };
     backend
-        .args([
-            "run",
-            "uvicorn",
-            "app.main:app",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &BACKEND_PORT.to_string(),
-        ])
         .current_dir(&dir)
         .env("DATA_DIR", app_data_dir.join("data"))
         .env("PROJECTS_DIR", &projects_dir)
@@ -403,12 +442,16 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<Child, String> {
     no_console(&mut backend);
     backend
         .spawn()
-        .map_err(|e| {
-            format!(
+        .map_err(|e| match &offline {
+            Some(b) => format!(
+                "failed to start the Dagster Designer backend with the bundled Python {:?} in {:?}: {e}",
+                b.python, dir
+            ),
+            None => format!(
                 "failed to start the Dagster Designer backend via `{:?} run` in {:?}: {e}\n\
                  In a dev build, make sure `uv` is installed and on PATH (https://docs.astral.sh/uv/).",
                 uv, dir
-            )
+            ),
         })
 }
 
@@ -1550,6 +1593,41 @@ fn main() {
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod offline_launch_tests {
+    use super::*;
+
+    fn bundle(python_exe: &str, files: &[&str]) -> tempfile::TempDir {
+        let res = tempfile::tempdir().unwrap();
+        let off = res.path().join("offline");
+        std::fs::create_dir_all(off.join("python/bin")).unwrap();
+        std::fs::write(off.join("bundle.json"), format!(r#"{{"python_exe": "{python_exe}", "library_version": "0.10.249"}}"#)).unwrap();
+        for f in files {
+            std::fs::write(off.join(f), "").unwrap();
+        }
+        res
+    }
+
+    #[test]
+    fn a_complete_bundle_is_used() {
+        let res = bundle("python/bin/python3.12", &["python/bin/python3.12", "launch_backend.py"]);
+        let got = offline_launch(res.path()).expect("bundle should be found");
+        assert_eq!(got.python, res.path().join("offline/python/bin/python3.12"));
+        assert_eq!(got.launcher, res.path().join("offline/launch_backend.py"));
+        assert_eq!(got.dir, res.path().join("offline"));
+    }
+
+    #[test]
+    fn an_incomplete_or_missing_bundle_falls_back_to_uv_run() {
+        assert_eq!(offline_launch(tempfile::tempdir().unwrap().path()), None); // no offline/ at all (a dev-style build)
+        assert_eq!(offline_launch(bundle("python/bin/python3.12", &["launch_backend.py"]).path()), None); // no Python
+        assert_eq!(offline_launch(bundle("python/bin/python3.12", &["python/bin/python3.12"]).path()), None); // no launcher
+        let res = bundle("python/bin/python3.12", &["python/bin/python3.12", "launch_backend.py"]);
+        std::fs::write(res.path().join("offline/bundle.json"), "not json").unwrap();
+        assert_eq!(offline_launch(res.path()), None);
+    }
 }
 
 #[cfg(test)]
