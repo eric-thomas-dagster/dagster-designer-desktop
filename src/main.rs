@@ -638,6 +638,9 @@ fn build_menu(
     let import_project = MenuItemBuilder::with_id("project:import", "Import Project…").build(app)?;
     let import_dbt_cloud =
         MenuItemBuilder::with_id("project:import-dbt-cloud", "Import from dbt Cloud…").build(app)?;
+    // Another orchestration or ETL tool (Airflow, ADF, SSIS, Control-M, ...): the page runs that tool's migration skill.
+    let import_from_tool =
+        MenuItemBuilder::with_id("project:import-from", "Import from…").build(app)?;
     let open_dagster_plus =
         MenuItemBuilder::with_id("project:open-dagster-plus", "Open Dagster+ Project…").build(app)?;
     let save_project = MenuItemBuilder::with_id("project:save", "Save")
@@ -652,6 +655,7 @@ fn build_menu(
         .separator()
         .item(&import_project)
         .item(&import_dbt_cloud)
+        .item(&import_from_tool)
         .item(&open_dagster_plus)
         .separator()
         .item(&save_project)
