@@ -47,6 +47,9 @@ jobs:
         run: |
           mkdir -p dagster_designer/src-tauri/vendor/uv
           touch dagster_designer/src-tauri/vendor/uv/uv dagster_designer/src-tauri/vendor/uv/uvx
+          # tauri.conf.json bundles vendor/offline/ (the Release build's offline bundle); any file will do here.
+          mkdir -p dagster_designer/src-tauri/vendor/offline
+          touch dagster_designer/src-tauri/vendor/offline/README.txt
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |

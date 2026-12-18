@@ -34,6 +34,16 @@ Releases include a `.AppImage` and a `.deb` (x86_64) alongside the macOS and Win
 
 To try a change to the build without publishing anything, run the Release workflow from your branch with "Publish" unchecked: it builds every platform and keeps the installers as run artifacts.
 
+## Works offline from the first launch
+
+Release builds carry everything the app needs with no network (`scripts/build-offline-bundle.sh`, run by the Release workflow on each platform, writes it to `vendor/offline/`, bundled as `offline/`):
+
+- a managed Python (python-build-standalone, the builds `uv python install` uses) and a wheelhouse of the backend's locked dependencies. The shell starts the backend with that Python running `launch_backend.py`, which installs the backend's environment into the app-data folder from the wheels on first launch (and after an update changes them), then runs uvicorn. No `uv run`, no downloads.
+- the wheels a new project needs: create-dagster, dagster, the dg CLI, dagster-webserver, hatchling, and Eric's component library with its CLI. When the package index can't be reached, the backend points uv at the wheelhouse, so projects can still be created and components added (only extra requirements of a component that aren't bundled need the network). A project created offline is limited to the bundled Python's version until its next online dependency install.
+- the catalog: the library wheel ships its own `manifest.json` and every `schema.json`, so it is also the catalog snapshot, matched to the library version a project gets offline. Designer uses it when GitHub is unreachable and says so ("Offline: using bundled catalog from <date>"); the live catalog comes back by itself.
+
+The bundle adds roughly 125 MB of wheels and a ~25 MB (compressed) Python to each installer. The launch test runs the built app's backend with networking blocked and creates a project offline before anything is published. A build without the bundle (a local `npm run app:build`) still works: it starts the backend with `uv run` and downloads what it needs, as before.
+
 ## Updates
 
 Release builds check GitHub releases on launch (and via **Dagster Designer ▸ Check for Updates…**) and ask before installing anything. Update packages are signed; the public key is in `tauri.conf.json` (`plugins.updater.pubkey`) and the private key is the `TAURI_SIGNING_PRIVATE_KEY` repo secret (a copy lives outside the repo at `~/.tauri/dagster-designer.key` on the maintainer's machine -- losing it means existing installs can't be updated). `release.yml` publishes `latest.json` alongside each build.

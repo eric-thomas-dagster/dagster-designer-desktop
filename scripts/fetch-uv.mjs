@@ -61,7 +61,10 @@ async function fetchWindows() {
     // Windows 10 1803+ / Server 2019+ ship a real bsdtar as tar.exe, which
     // (unlike GNU tar) also handles .zip -- same binary macOS's own
     // default `tar` is built on, so this call is identical on both.
-    execFileSync('tar', ['-xf', zipPath, '-C', workDir]);
+    // Name it by path: under Git Bash (e.g. a CI step with shell: bash) a
+    // bare `tar` is GNU tar, which reads `C:` in the path as a remote host.
+    const systemTar = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    execFileSync(existsSync(systemTar) ? systemTar : 'tar', ['-xf', zipPath, '-C', workDir]);
     mkdirSync(vendorDir, { recursive: true });
     // uv's Windows release zip extracts flat (uv.exe, uvx.exe, uv.pdb, ...)
     // at the archive root, unlike the Unix tarballs' uv-<target>/ subfolder.
@@ -106,6 +109,16 @@ function fetchMac() {
     stdio: 'inherit',
     env: process.env,
   });
+}
+
+// tauri.conf.json bundles vendor/offline/ (the offline bundle: Python + wheels, built by build-offline-bundle.sh, which the
+// Release workflow runs before this). A build without it still needs the folder to exist; the app then starts the backend
+// with `uv run` and downloads what it needs, as before.
+const offlineDir = join(scriptDir, '..', 'vendor', 'offline');
+if (!existsSync(join(offlineDir, 'bundle.json'))) {
+  mkdirSync(offlineDir, { recursive: true });
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(join(offlineDir, 'README.txt'), 'No offline bundle in this build (scripts/build-offline-bundle.sh makes one).\n');
 }
 
 if (process.platform === 'win32') {

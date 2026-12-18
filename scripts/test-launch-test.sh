@@ -37,6 +37,39 @@ STUB
   echo "$dir"
 }
 
+# Adds an offline bundle to a fake bundle: bundle.json, launch_backend.py, a wheelhouse, and a "python" that serves the way the
+# real launcher ends up doing (and runs `-c` snippets with the real python3, for the script's JSON checks).
+add_offline() {
+  local dir="$1" off="$1/offline"
+  mkdir -p "$off/python/bin" "$off/wheelhouse"
+  echo '{"python_exe": "python/bin/python3.12", "library_version": "0.0-fake"}' > "$off/bundle.json"
+  echo "# fake" > "$off/launch_backend.py"
+  cat > "$off/python/bin/python3.12" <<'STUB'
+#!/usr/bin/env bash
+[ "$1" = "-c" ] && exec python3 "$@"
+while [ "$1" != "--port" ]; do shift; done; port="$2"
+exec python3 - "$port" <<'PY'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(json.dumps({"status": "ok"} if self.path == "/health" else []).encode())
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+STUB
+  chmod +x "$off/python/bin/python3.12"
+  # The bundled backend starts through the launcher, never `uv run`: this uv only answers --version.
+  cat > "$dir/bin/uv" <<'STUB'
+#!/usr/bin/env bash
+[ "$1" = "--version" ] && { echo "uv 0.0-fake"; exit 0; }
+echo "uv $* used despite the offline bundle" >&2; exit 1
+STUB
+  chmod +x "$dir/bin/uv"
+  echo "$dir"
+}
+
 check() {  # name, expected exit (0|1), expected text in the output, then the command
   local name=$1 want=$2 text=$3; shift 3
   local out; out=$("$@" 2>&1); local rc=$?
@@ -68,4 +101,12 @@ check "a missing uv.lock is caught"                     1 "missing uv.lock"     
 d=$(make_bundle noexec serve); chmod -x "$d/bin/uv"
 check "a uv that isn't executable is caught"            1 "uv is not executable" ./launch-test.sh "$d"
 check "no argument prints usage"                        1 "usage"                       ./launch-test.sh
+
+d=$(add_offline "$(make_bundle offline serve)")
+check "a build with the offline bundle starts through it" 0 "offline bundle:"            env TIMEOUT=30 ./launch-test.sh "$d"
+d=$(add_offline "$(make_bundle offnopy serve)"); rm -f "$d/offline/python/bin/python3.12"
+check "a bundle without its Python is caught"            1 "Python is missing"           ./launch-test.sh "$d"
+d=$(add_offline "$(make_bundle offnolauncher serve)"); rm -f "$d/offline/launch_backend.py"
+check "a bundle without launch_backend.py is caught"     1 "missing launch_backend.py"   ./launch-test.sh "$d"
+check "OFFLINE=1 needs the offline bundle"               1 "no offline bundle"           env OFFLINE=1 ./launch-test.sh "$(make_bundle nooff serve)"
 exit $fail
