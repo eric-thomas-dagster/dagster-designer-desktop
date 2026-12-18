@@ -38,6 +38,12 @@ To try a change to the build without publishing anything, run the Release workfl
 
 Release builds check GitHub releases on launch (and via **Dagster Designer ▸ Check for Updates…**) and ask before installing anything. Update packages are signed; the public key is in `tauri.conf.json` (`plugins.updater.pubkey`) and the private key is the `TAURI_SIGNING_PRIVATE_KEY` repo secret (a copy lives outside the repo at `~/.tauri/dagster-designer.key` on the maintainer's machine -- losing it means existing installs can't be updated). `release.yml` publishes `latest.json` alongside each build.
 
+## Opening projects from the OS
+
+- **Open Recent**: the Project menu (macOS menu bar), the Dock icon's right-click menu (macOS), the taskbar jump list (Windows), the tray menu, and the page's own Project menu (all platforms). The list lives in `recent-projects.json` in the app-data folder; the page reports each project it opens (`note_recent_project`).
+- **`designer .`**: *Dagster Designer ▸ Install 'designer' Command in PATH…* (macOS) or *Project ▸ Install 'designer' command…* in the page writes a small script to the app-data `bin/` folder and links it as `/usr/local/bin/designer` (macOS, asking for an administrator password if needed, else `~/.local/bin`), `~/.local/bin/designer` (Linux), or adds that folder to the user PATH as `designer.cmd` (Windows).
+- **Folder arguments**: `dagster-designer <folder>`, a second launch with a folder (forwarded by the single-instance plugin), a folder dropped on the Dock icon (`Info.plist` declares folders), and `dagster-designer://open?path=<absolute folder>` links all hand the folder to the page, which opens that project or offers to import it.
+
 ## Logs
 
 The backend writes `backend.log` (plus the last three runs as `.1`–`.3`) to the app-data folder; **Help ▸ Reveal Logs in Finder** opens it.

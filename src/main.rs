@@ -1,12 +1,20 @@
 // Prevents an extra console window from popping up on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli_install;
+#[cfg(target_os = "macos")]
+mod dock;
 mod editor;
+#[cfg(windows)]
+mod jumplist;
+mod open_path;
+mod recent;
 mod secrets;
 
+use recent::RecentList;
 use secrets::SecretStore;
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -40,7 +48,7 @@ fn no_console(cmd: &mut Command) -> &mut Command {
 /// collide. Only build_menu (macOS-only, see below) actually reads these
 /// fields back out -- on other platforms set_page_menu just discards the
 /// whole struct, which is why the fields need allow(dead_code) there.
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Clone)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct PageAction {
     id: String,
@@ -61,6 +69,24 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 /// While true, closing the window hides it to the tray instead of quitting, so the app keeps watching Dagster+ runs.
 static BACKGROUND_MODE: AtomicBool = AtomicBool::new(false);
 const TRAY_ID: &str = "main-tray";
+
+/// The current page's menu (see set_page_menu), kept so the menu bar can be rebuilt when the recent list changes without losing it.
+#[cfg(target_os = "macos")]
+static PAGE_MENU: Mutex<Option<(String, Vec<PageAction>)>> = Mutex::new(None);
+
+/// The recent-projects list (recent.rs), loaded at startup and saved on every change.
+struct RecentState(Mutex<RecentList>);
+
+/// Folders the OS asked us to open (command line, Dock, Open Recent) before the page was ready to take them. Once the page has
+/// collected them (take_pending_open_paths) later ones go straight to it as "open-project-path" events.
+#[derive(Default)]
+struct PendingOpen {
+    page_ready: bool,
+    paths: Vec<String>,
+}
+struct PendingOpenState(Mutex<PendingOpen>);
+
+const OS: &str = std::env::consts::OS;
 
 /// Shows a native error dialog off the main thread (blocking dialogs deadlock
 /// there on macOS) and optionally exits afterwards. Used instead of panic!,
@@ -529,6 +555,7 @@ fn build_menu(
         .build(app)?;
 
     let check_updates = MenuItemBuilder::with_id("native:update", "Check for Updates…").build(app)?;
+    let install_cli_item = MenuItemBuilder::with_id("native:install-cli", "Install 'designer' Command in PATH…").build(app)?;
     let reveal_logs_item = MenuItemBuilder::with_id("native:logs", "Reveal Logs in Finder").build(app)?;
 
     // The app's own About (version, links, who made it) lives in Settings; the system's stock panel has none of that.
@@ -546,6 +573,7 @@ fn build_menu(
         .item(&check_updates)
         .separator()
         .item(&settings)
+        .item(&install_cli_item)
         .separator()
         .item(&PredefinedMenuItem::services(app, None)?)
         .separator()
@@ -616,9 +644,11 @@ fn build_menu(
         .accelerator("CmdOrCtrl+S")
         .build(app)?;
 
+    let open_recent = recent_submenu(app)?;
     let project_menu = SubmenuBuilder::new(app, "Project")
         .item(&new_project)
         .item(&open_project)
+        .item(&open_recent)
         .separator()
         .item(&import_project)
         .item(&import_dbt_cloud)
@@ -707,6 +737,316 @@ fn build_menu(
     builder.item(&window_menu).item(&help_menu).build()
 }
 
+/// Menu ids for the recent projects: "recent:<index>" into the list, and "recent:clear".
+const RECENT_CLEAR_ID: &str = "recent:clear";
+
+fn recent_item_id(index: usize) -> String {
+    format!("recent:{index}")
+}
+
+fn recent_index_from_id(id: &str) -> Option<usize> {
+    id.strip_prefix("recent:")?.parse().ok()
+}
+
+fn recent_snapshot(app: &AppHandle) -> Vec<recent::RecentProject> {
+    app.state::<RecentState>().0.lock().unwrap().projects.clone()
+}
+
+/// File ▸ Open Recent (in the Project menu, this app's File menu): the projects, then Clear Recent.
+#[cfg(target_os = "macos")]
+fn recent_submenu(app: &AppHandle) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
+    let projects = recent_snapshot(app);
+    let mut builder = SubmenuBuilder::new(app, "Open Recent");
+    if projects.is_empty() {
+        builder = builder.item(&MenuItemBuilder::with_id("recent:none", "No Recent Projects").enabled(false).build(app)?);
+    } else {
+        for (i, label) in recent::menu_labels(OS, &projects).into_iter().enumerate() {
+            builder = builder.item(&MenuItemBuilder::with_id(recent_item_id(i), label).build(app)?);
+        }
+        builder = builder.separator().item(&MenuItemBuilder::with_id(RECENT_CLEAR_ID, "Clear Recent").build(app)?);
+    }
+    builder.build()
+}
+
+/// The tray icon's menu: open the window, the recent projects, quit.
+fn tray_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{MenuBuilder, MenuItemBuilder};
+    let projects = recent_snapshot(app);
+    let mut builder = MenuBuilder::new(app)
+        .item(&MenuItemBuilder::with_id("tray-open", "Open Dagster Designer").build(app)?)
+        .separator();
+    if !projects.is_empty() {
+        for (i, label) in recent::menu_labels(OS, &projects).into_iter().enumerate() {
+            builder = builder.item(&MenuItemBuilder::with_id(recent_item_id(i), label).build(app)?);
+        }
+        builder = builder
+            .item(&MenuItemBuilder::with_id(RECENT_CLEAR_ID, "Clear Recent").build(app)?)
+            .separator();
+    }
+    builder.item(&MenuItemBuilder::with_id("tray-quit", "Quit").build(app)?).build()
+}
+
+/// Brings every place that shows the recent list up to date: the menu bar and Dock menu (macOS), the jump list (Windows), and
+/// the tray menu.
+fn refresh_recent_menus(app: &AppHandle) {
+    let projects = recent_snapshot(app);
+    #[cfg(target_os = "macos")]
+    {
+        let labels = recent::menu_labels(OS, &projects);
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let page = PAGE_MENU.lock().unwrap().clone();
+            let page_ref = page.as_ref().map(|(t, a)| (t.as_str(), a.as_slice()));
+            match build_menu(&handle, page_ref) {
+                Ok(menu) => {
+                    let _ = handle.set_menu(menu);
+                }
+                Err(e) => eprintln!("menu rebuild failed: {e}"),
+            }
+            dock::set_items(&labels);
+        });
+    }
+    #[cfg(windows)]
+    jumplist::update(projects.clone());
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = &projects;
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        match tray_menu(app) {
+            Ok(menu) => {
+                let _ = tray.set_menu(Some(menu));
+            }
+            Err(e) => eprintln!("tray menu rebuild failed: {e}"),
+        }
+    }
+}
+
+fn recent_file(app: &AppHandle) -> PathBuf {
+    app.path().app_data_dir().expect("could not resolve app data dir").join("recent-projects.json")
+}
+
+fn change_recent(app: &AppHandle, change: impl FnOnce(&mut RecentList)) {
+    {
+        let state = app.state::<RecentState>();
+        let mut list = state.0.lock().unwrap();
+        change(&mut list);
+        if let Err(e) = list.save(&recent_file(app)) {
+            eprintln!("couldn't save the recent projects list: {e}");
+        }
+    }
+    refresh_recent_menus(app);
+}
+
+/// Opens a project folder the OS handed us: brings the window forward and gives the folder to the page, which finds (or offers
+/// to import) the project. A folder that no longer exists is dropped from the recent list with a note instead.
+fn request_open(app: &AppHandle, folder: PathBuf) {
+    show_main_window(app);
+    let path = folder.to_string_lossy().into_owned();
+    if !folder.is_dir() {
+        change_recent(app, |list| list.remove(OS, &path));
+        let app = app.clone();
+        std::thread::spawn(move || {
+            app.dialog()
+                .message(format!("{path} doesn't exist anymore (or isn't a folder), so there's nothing to open."))
+                .title("Folder not found")
+                .kind(MessageDialogKind::Warning)
+                .blocking_show();
+        });
+        return;
+    }
+    let state = app.state::<PendingOpenState>();
+    let mut pending = state.0.lock().unwrap();
+    if pending.page_ready {
+        let _ = app.emit("open-project-path", path);
+    } else {
+        pending.paths.push(path);
+    }
+}
+
+fn open_folder_args(app: &AppHandle, args: &[String], cwd: &Path) {
+    for folder in open_path::folder_args(args, cwd) {
+        request_open(app, folder);
+    }
+}
+
+/// Called by the page once it can open projects: hands over any folders that arrived before that, and from now on they come as
+/// "open-project-path" events.
+#[tauri::command]
+fn take_pending_open_paths(state: State<PendingOpenState>) -> Vec<String> {
+    let mut pending = state.0.lock().unwrap();
+    pending.page_ready = true;
+    std::mem::take(&mut pending.paths)
+}
+
+/// The page opened a project that lives in `path`: put it at the top of Open Recent.
+#[tauri::command]
+fn note_recent_project(app: AppHandle, path: String, name: String) {
+    change_recent(&app, |list| list.add(OS, &path, &name));
+}
+
+#[tauri::command]
+fn get_recent_projects(app: AppHandle) -> Vec<recent::RecentProject> {
+    recent_snapshot(&app)
+}
+
+#[tauri::command]
+fn clear_recent_projects(app: AppHandle) {
+    change_recent(&app, RecentList::clear);
+}
+
+/// Open Recent from the page's own menu (Windows and Linux have no menu bar): same path as the native menu.
+#[tauri::command]
+fn open_recent_project(app: AppHandle, path: String) {
+    request_open(&app, PathBuf::from(path));
+}
+
+fn on_recent_picked(app: &AppHandle, index: usize) {
+    if let Some(p) = recent_snapshot(app).get(index) {
+        request_open(app, PathBuf::from(&p.path));
+    }
+}
+
+/// Install 'designer' Command in PATH: asks first, then installs (see cli_install.rs) and says how to use it. Blocking dialogs,
+/// so it runs on its own thread.
+#[tauri::command]
+fn install_cli_command(app: AppHandle) {
+    std::thread::spawn(move || {
+        if let Err(e) = install_cli_blocking(&app) {
+            app.dialog().message(e).title("Couldn't install the 'designer' command").kind(MessageDialogKind::Error).blocking_show();
+        }
+    });
+}
+
+fn ask(app: &AppHandle, title: &str, message: String, ok: &str) -> bool {
+    app.dialog()
+        .message(message)
+        .title(title)
+        .buttons(MessageDialogButtons::OkCancelCustom(ok.into(), "Cancel".into()))
+        .blocking_show()
+}
+
+fn tell(app: &AppHandle, title: &str, message: String) {
+    app.dialog().message(message).title(title).kind(MessageDialogKind::Info).blocking_show();
+}
+
+fn install_cli_blocking(app: &AppHandle) -> Result<(), String> {
+    let bin_dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("bin");
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let title = "Install the 'designer' command";
+    let done_title = "The 'designer' command is installed";
+
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = cli_install::mac_bundle_of(&exe)
+            .ok_or("The command can only be installed from the installed app, not a development build.")?;
+        let link = Path::new("/usr/local/bin").join(cli_install::COMMAND);
+        if !ask(
+            app,
+            title,
+            format!(
+                "This lets you type `designer .` in Terminal to open the current folder in Dagster Designer.\n\n\
+                 It saves a small script in {} and links it as {}. If that folder needs administrator rights, macOS asks for your password.",
+                bin_dir.display(),
+                link.display()
+            ),
+            "Install",
+        ) {
+            return Ok(());
+        }
+        let script = bin_dir.join(cli_install::COMMAND);
+        cli_install::write_script(&script, &cli_install::mac_script(&bundle))?;
+        match cli_install::symlink(&script, &link) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.to_string()),
+            Err(_) => {
+                let as_admin = Command::new("osascript")
+                    .args(["-e", &cli_install::mac_admin_link_script(&script, &link)])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !as_admin {
+                    // No password (or no admin account): fall back to a folder the user owns.
+                    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+                    let local_bin = home.join(".local").join("bin");
+                    std::fs::create_dir_all(&local_bin).map_err(|e| e.to_string())?;
+                    let link = local_bin.join(cli_install::COMMAND);
+                    cli_install::symlink(&script, &link).map_err(|e| e.to_string())?;
+                    tell(
+                        app,
+                        done_title,
+                        format!(
+                            "Linked it as {} instead of /usr/local/bin.\n\nIf Terminal says `designer: command not found`, add this line to ~/.zshrc and open a new window:\n\nexport PATH=\"$HOME/.local/bin:$PATH\"",
+                            link.display()
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        tell(app, done_title, "Open a new Terminal window and type `designer .` in a project folder to open it here.".into());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // An AppImage runs from a temporary mount; $APPIMAGE is the file itself, which is what the command must start.
+        let program = std::env::var_os("APPIMAGE").map(PathBuf::from).unwrap_or(exe);
+        let home = app.path().home_dir().map_err(|e| e.to_string())?;
+        let local_bin = home.join(".local").join("bin");
+        let link = local_bin.join(cli_install::COMMAND);
+        if !ask(
+            app,
+            title,
+            format!(
+                "This lets you type `designer .` in a terminal to open the current folder in Dagster Designer.\n\n\
+                 It saves a small script in {} and links it as {}.",
+                bin_dir.display(),
+                link.display()
+            ),
+            "Install",
+        ) {
+            return Ok(());
+        }
+        let script = bin_dir.join(cli_install::COMMAND);
+        cli_install::write_script(&script, &cli_install::linux_script(&program))?;
+        std::fs::create_dir_all(&local_bin).map_err(|e| e.to_string())?;
+        cli_install::symlink(&script, &link).map_err(|e| e.to_string())?;
+        let on_path = std::env::var("PATH").map(|p| cli_install::on_posix_path(&p, &local_bin)).unwrap_or(false);
+        let hint = if on_path {
+            String::new()
+        } else {
+            "\n\n~/.local/bin doesn't look like it's on your PATH. Add this line to ~/.bashrc (or your shell's startup file) and open a new terminal:\n\nexport PATH=\"$HOME/.local/bin:$PATH\"".into()
+        };
+        tell(app, done_title, format!("Open a new terminal and type `designer .` in a project folder to open it here.{hint}"));
+    }
+
+    #[cfg(windows)]
+    {
+        if !ask(
+            app,
+            title,
+            format!(
+                "This lets you type `designer .` in a terminal to open the current folder in Dagster Designer.\n\n\
+                 It saves a small designer.cmd in {} and adds that folder to your user PATH.",
+                bin_dir.display()
+            ),
+            "Install",
+        ) {
+            return Ok(());
+        }
+        cli_install::write_script(&bin_dir.join(format!("{}.cmd", cli_install::COMMAND)), &cli_install::windows_script(&exe))?;
+        cli_install::add_to_user_path(&bin_dir)?;
+        tell(app, done_title, "Open a new terminal window (ones already open keep the old PATH) and type `designer .` in a project folder to open it here.".into());
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = (bin_dir, exe, title, done_title);
+        return Err("Not supported on this platform.".into());
+    }
+
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
 /// Asks the frontend whether it's OK to quit, instead of exiting outright.
 /// Shared by every quit path (red-button close, Cmd+Q, Dock > Quit) so none
 /// of them can blow away unsaved Code Editor / Env Vars edits with no
@@ -749,9 +1089,7 @@ fn set_background_mode(app: AppHandle, enabled: bool) -> Result<(), String> {
     if app.tray_by_id(TRAY_ID).is_some() {
         return Ok(());
     }
-    let open = tauri::menu::MenuItemBuilder::with_id("tray-open", "Open Dagster Designer").build(&app).map_err(|e| e.to_string())?;
-    let quit = tauri::menu::MenuItemBuilder::with_id("tray-quit", "Quit").build(&app).map_err(|e| e.to_string())?;
-    let menu = tauri::menu::MenuBuilder::new(&app).item(&open).separator().item(&quit).build().map_err(|e| e.to_string())?;
+    let menu = tray_menu(&app).map_err(|e| e.to_string())?;
     let mut builder = tauri::tray::TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Dagster Designer: watching your Dagster+ runs")
         .menu(&menu)
@@ -805,6 +1143,7 @@ fn set_page_menu(app: AppHandle, title: Option<String>, actions: Vec<PageAction>
     }
     #[cfg(target_os = "macos")]
     {
+        *PAGE_MENU.lock().unwrap() = title.clone().map(|t| (t, actions.clone()));
         let page = title.as_deref().map(|t| (t, actions.as_slice()));
         let menu = build_menu(&app, page).map_err(|e| e.to_string())?;
         app.set_menu(menu).map_err(|e| e.to_string())?;
@@ -961,16 +1300,25 @@ fn main() {
         // than just cleaning up after the fact, like
         // kill_stale_backend_on_port does for the cases this can't
         // prevent, e.g. a previous crash).
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+        //
+        // A second launch with a folder (`designer .`, a jump-list entry, `dagster-designer <folder>`) hands its command line
+        // and working directory over here, and that folder opens in this window.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            show_main_window(app);
+            open_folder_args(app, &argv, Path::new(&cwd));
         }))
         .manage(BackendProcess(Mutex::new(None)))
+        .manage(PendingOpenState(Mutex::new(PendingOpen::default())))
         .setup(|app| {
             let handle = app.handle().clone();
+
+            app.manage(RecentState(Mutex::new(RecentList::load(OS, &recent_file(&handle)))));
+            #[cfg(windows)]
+            jumplist::update(recent_snapshot(&handle));
+            // A folder on our own command line (first launch): queued until the page asks for it.
+            if let Ok(cwd) = std::env::current_dir() {
+                open_folder_args(&handle, &std::env::args().collect::<Vec<_>>(), &cwd);
+            }
 
             // `dagster-designer://` links. The installers register the scheme on macOS and (MSI/NSIS) Windows; an AppImage on
             // Linux, and a dev build on Windows, have no installer, so they register it at runtime.
@@ -1107,12 +1455,31 @@ fn main() {
             secret_set,
             secret_delete,
             open_in_editor,
-            set_background_mode
+            set_background_mode,
+            take_pending_open_paths,
+            note_recent_project,
+            get_recent_projects,
+            clear_recent_projects,
+            open_recent_project,
+            install_cli_command
         ])
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
             if id == "quit" {
                 request_quit(app);
+                return;
+            }
+            // From the menu bar's Open Recent, the tray menu, or (macOS) the Dock menu.
+            if id == RECENT_CLEAR_ID {
+                clear_recent_projects(app.clone());
+                return;
+            }
+            if let Some(index) = recent_index_from_id(id) {
+                on_recent_picked(app, index);
+                return;
+            }
+            if id == "native:install-cli" {
+                install_cli_command(app.clone());
                 return;
             }
             if id == "native:update" {
@@ -1156,10 +1523,27 @@ fn main() {
         .build(context)
         .expect("error while building the Dagster Designer app")
         .run(|_app, _event| {
-            // Clicking the Dock icon while the window is hidden in the tray brings it back.
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = _event {
-                show_main_window(_app);
+            match _event {
+                // Clicking the Dock icon while the window is hidden in the tray brings it back.
+                tauri::RunEvent::Reopen { has_visible_windows: false, .. } => show_main_window(_app),
+                // A folder dropped on the Dock icon, or handed over by `designer .` (`open -a`). Deep links arrive here too;
+                // the deep-link plugin handles those.
+                tauri::RunEvent::Opened { urls } => {
+                    for folder in urls.iter().filter_map(open_path::folder_from_url) {
+                        request_open(_app, folder);
+                    }
+                }
+                tauri::RunEvent::Ready => {
+                    let handle = _app.clone();
+                    dock::install(move |tag| {
+                        if let Ok(index) = usize::try_from(tag) {
+                            on_recent_picked(&handle, index);
+                        }
+                    });
+                    dock::set_items(&recent::menu_labels(OS, &recent_snapshot(_app)));
+                }
+                _ => {}
             }
         });
 }
@@ -1172,6 +1556,14 @@ mod tray_tests {
     fn close_hides_only_in_background_mode() {
         assert_eq!(close_action(true), CloseAction::HideToTray);
         assert_eq!(close_action(false), CloseAction::AskToQuit);
+    }
+
+    #[test]
+    fn recent_menu_ids_round_trip_and_reject_others() {
+        assert_eq!(recent_index_from_id(&recent_item_id(3)), Some(3));
+        assert_eq!(recent_index_from_id(RECENT_CLEAR_ID), None);
+        assert_eq!(recent_index_from_id("recent:none"), None);
+        assert_eq!(recent_index_from_id("view:assets"), None);
     }
 }
 
