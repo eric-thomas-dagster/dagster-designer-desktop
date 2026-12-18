@@ -30,6 +30,28 @@ window-vibrancy = "0.6"
 # Linux D-Bus client in so no system libdbus is needed.
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "vendored"] }
 
+# macOS Dock menu (dock.rs): AppKit calls the app delegate for it, which Tauri doesn't expose. Same versions tao already uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSMenu", "NSMenuItem"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+
+# Windows taskbar jump list (jumplist.rs) and adding the `designer` command's folder to the user PATH (cli_install.rs). Same
+# versions Tauri already builds.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Storage_EnhancedStorage",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.55"
+
 [profile.release]
 panic = "abort"
 codegen-units = 1
