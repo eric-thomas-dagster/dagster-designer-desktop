@@ -61,7 +61,10 @@ async function fetchWindows() {
     // Windows 10 1803+ / Server 2019+ ship a real bsdtar as tar.exe, which
     // (unlike GNU tar) also handles .zip -- same binary macOS's own
     // default `tar` is built on, so this call is identical on both.
-    execFileSync('tar', ['-xf', zipPath, '-C', workDir]);
+    // Name it by path: under Git Bash (e.g. a CI step with shell: bash) a
+    // bare `tar` is GNU tar, which reads `C:` in the path as a remote host.
+    const systemTar = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    execFileSync(existsSync(systemTar) ? systemTar : 'tar', ['-xf', zipPath, '-C', workDir]);
     mkdirSync(vendorDir, { recursive: true });
     // uv's Windows release zip extracts flat (uv.exe, uvx.exe, uv.pdb, ...)
     // at the archive root, unlike the Unix tarballs' uv-<target>/ subfolder.
