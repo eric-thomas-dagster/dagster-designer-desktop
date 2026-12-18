@@ -13,6 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: ./scripts/test-auto-release.sh
       - run: ./scripts/test-launch-test.sh
+      - run: python3 scripts/test_launch_backend.py
 
   cargo-check:
     strategy:
