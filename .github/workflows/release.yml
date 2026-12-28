@@ -92,6 +92,7 @@ jobs:
         run: |
           ./scripts/test-auto-release.sh
           ./scripts/test-launch-test.sh
+          bash scripts/test-upload-release.sh
 
   # What changed since the previous release: the commit subjects in dagster_designer between the commit the
   # last release recorded ("Built from dagster_designer@<sha>" in its notes) and the one being built now.
@@ -320,24 +321,20 @@ jobs:
 
       - name: Publish to the rolling "latest" release
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: Latest build (v${{ env.VERSION }})
-          body_path: release-notes/notes-pending.md
-          make_latest: true
-          files: out/*
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash dagster_designer/src-tauri/scripts/upload-release.sh latest "Latest build (v$VERSION)" release-notes/notes-pending.md true out/*
 
       # An immutable, versioned copy with the same notes, so an older build stays downloadable.
       - name: Publish the versioned release
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ env.VERSION }}
-          name: v${{ env.VERSION }}
-          body_path: release-notes/notes.md
-          make_latest: false
-          files: out/*
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash dagster_designer/src-tauri/scripts/upload-release.sh "v$VERSION" "v$VERSION" release-notes/notes.md false out/*
 
   # The updater polls releases/latest/download/latest.json: one manifest naming
   # this build's version and each platform's signed update package.
@@ -376,8 +373,13 @@ jobs:
                '.platforms["linux-x86_64"] = {signature: $sig, url: $url}' latest.json > latest.tmp && mv latest.tmp latest.json
           fi
           cat latest.json
-          gh release upload latest latest.json --repo "$REPO" --clobber
-          gh release upload "v$VERSION" latest.json --repo "$REPO" --clobber
+          for tag in latest "v$VERSION"; do
+            for try in 1 2 3 4 5; do
+              gh release upload "$tag" latest.json --repo "$REPO" --clobber && break
+              [ "$try" = 5 ] && exit 1
+              sleep $((try * 10))
+            done
+          done
       # Every platform published (this job only runs when all builds succeeded): now record which dagster_designer commit
       # the rolling release was built from, which is what scripts/auto-release.sh reads.
       - uses: actions/download-artifact@v4

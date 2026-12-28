@@ -1,0 +1,2 @@
+# bash can not read Windows line endings, and the Windows build checks these out too
+*.sh text eol=lf
