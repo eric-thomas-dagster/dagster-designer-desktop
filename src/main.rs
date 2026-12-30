@@ -637,24 +637,27 @@ fn build_menu(
         .item(&PredefinedMenuItem::select_all(app, None)?)
         .build()?;
 
-    // Mirrors the left-nav rail's tabs (App.tsx's `navItems`) so the main
-    // sections are jumpable without reaching for the mouse -- Cmd+1..9 for
-    // the first 9, same convention as browser tabs. "Code" and "Resources"
-    // are the 10th/11th slots and intentionally get no accelerator. The
-    // frontend (App.tsx) owns actually switching the tab and ignores
-    // "view:code" for Dagster+ projects, where that tab isn't shown.
-    let view_items: [(&str, &str, Option<&str>); 11] = [
-        ("assets", "Assets", Some("CmdOrCtrl+1")),
-        ("ingestions", "Ingestions", Some("CmdOrCtrl+2")),
-        ("dbt", "dbt", Some("CmdOrCtrl+3")),
-        ("monitors", "Monitors", Some("CmdOrCtrl+4")),
-        ("alerts", "Alerts", Some("CmdOrCtrl+5")),
-        ("runs", "Runs", Some("CmdOrCtrl+6")),
-        ("pipelines", "Pipelines", Some("CmdOrCtrl+7")),
-        ("primitives", "Automation", Some("CmdOrCtrl+8")),
-        ("library", "Library", Some("CmdOrCtrl+9")),
+    // The app's sidebar, from the top, with the names it shows: Cmd+1..9 for the first nine (the same list as
+    // TAB_SHORTCUT_ORDER in the app's lib/shortcuts.ts, so change both together), then the rest without one. The last
+    // three sit behind the sidebar's Advanced switch, which the app turns on when one is picked. The frontend (App.tsx)
+    // switches the page, and ignores one the open project doesn't have, such as "view:code" for Dagster+ projects.
+    let view_items: [(&str, &str, Option<&str>); 15] = [
+        ("home", "Insights", Some("CmdOrCtrl+1")),
+        ("assets", "Map", Some("CmdOrCtrl+2")),
+        ("catalog", "Catalog", Some("CmdOrCtrl+3")),
+        ("templates", "Templates", Some("CmdOrCtrl+4")),
+        ("ingestions", "Ingestions", Some("CmdOrCtrl+5")),
+        ("resources", "Connections", Some("CmdOrCtrl+6")),
+        ("agents", "Agents", Some("CmdOrCtrl+7")),
+        ("activate", "Activate", Some("CmdOrCtrl+8")),
+        // "&&" shows as one "&": a single one marks a shortcut letter and is dropped.
+        ("primitives", "Schedules && triggers", Some("CmdOrCtrl+9")),
+        ("monitors", "Monitors", None),
+        ("alerts", "Alerts", None),
+        ("runs", "Runs", None),
+        ("dbt", "dbt", None),
+        ("library", "Library", None),
         ("code", "Code", None),
-        ("resources", "Resources", None),
     ];
     let mut view_menu_builder = SubmenuBuilder::new(app, "View");
     for (id, label, accel) in view_items {
