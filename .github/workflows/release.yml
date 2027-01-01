@@ -201,6 +201,21 @@ jobs:
           node scripts/fetch-uv.mjs
           ./scripts/build-offline-bundle.sh
 
+      # Designer's own app at Google, so people sign in to Google without making a client first (backend/app/services/
+      # google_app.py says for which services). It is the file Google offers for a "Desktop app" client, and ends up readable in
+      # every download: Google doesn't treat the secret in such a file as one. Without the repository secret, nothing changes.
+      - name: Add Designer's app at Google
+        shell: bash
+        working-directory: dagster_designer
+        env:
+          GOOGLE_CLIENT_JSON: ${{ secrets.GOOGLE_CLIENT_JSON }}
+        run: |
+          [ -n "$GOOGLE_CLIENT_JSON" ] || { echo "not set: people use a client of their own"; exit 0; }
+          node -e '
+            const c = JSON.parse(process.env.GOOGLE_CLIENT_JSON)
+            if (!c.installed?.client_id || !c.installed?.client_secret) throw new Error("GOOGLE_CLIENT_JSON is not the file of a Desktop app client")
+            require("fs").writeFileSync("backend/app/google-client.json", JSON.stringify(c))'
+
       # Real uv binaries this time (unlike ci.yml's empty placeholders) --
       # fetch-uv.mjs dispatches to fetch-uv.sh (macOS, universal2 via lipo)
       # or its own Windows zip-extract path.
