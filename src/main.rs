@@ -423,6 +423,8 @@ fn spawn_backend(app: &tauri::AppHandle) -> Result<Child, String> {
         .current_dir(&dir)
         .env("DATA_DIR", app_data_dir.join("data"))
         .env("PROJECTS_DIR", &projects_dir)
+        // So that it can say when a newer Designer is out, and when a project was last saved with one.
+        .env("DESIGNER_VERSION", app.package_info().version.to_string())
         // Windows defaults text I/O to the system code page (cp1252
         // observed) rather than UTF-8 -- this codebase writes plenty of
         // emoji into generated files (definitions.py comments, etc.), not
